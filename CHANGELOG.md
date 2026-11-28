@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-11-28
 
 - Non-blocking, fail-silent `DashboardTelemetry` and `DashboardConfig` (`SELFHEAL_DASHBOARD_URL`,
   `SELFHEAL_DASHBOARD_KEY`, `SELFHEAL_APP_NAME`) with bounded LRU state, code-hash keyed

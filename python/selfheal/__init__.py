@@ -15,4 +15,4 @@ __all__ = ["SelfHealConfig", "SelfHealRuntime", "RepairReview", "RepairResult",
            "LiveTarget", "TerminalReporter", "SelfHealAgent", "AgentConfig", "ConfigurationError", "RepairTimeout",
            "HealthSuite", "PropertyCheck", "ScenarioCheck", "protect", "Protection", "ProtectedModule",
            "DashboardConfig", "DashboardTelemetry", "function_code_hash"]
-__version__ = "0.3.0"
+__version__ = "0.4.0"
