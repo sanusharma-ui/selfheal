@@ -23,7 +23,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64
             artifact: macos-intel
-          - os: macos-14
+          - os: macos-15
             target: aarch64
             artifact: macos-arm64
     runs-on: ${{ matrix.os }}
