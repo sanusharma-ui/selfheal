@@ -28,9 +28,16 @@ class SelfHealAgent:
     """
 
     def __init__(self, runtime: SelfHealRuntime, targets: tuple[LiveTarget, ...], *,
-                 config: AgentConfig | None = None):
+                 config: AgentConfig | None = None,
+                 ignore_exceptions: tuple[type[Exception], ...] = ()):
         if not targets or len({target.name for target in targets}) != len(targets):
             raise ValueError("Register targets with unique names")
+        if (not isinstance(ignore_exceptions, tuple)
+                or any(not (isinstance(kind, type) and issubclass(kind, Exception))
+                       for kind in ignore_exceptions)):
+            raise ValueError("ignore_exceptions must be a tuple of Exception subclasses")
+        # Expected business errors (for example input validation) must not spend AI budget.
+        self._ignored_exceptions = ignore_exceptions
         for target in targets:
             source = runtime.language.source_file(target.module_name)
             source.relative_to(runtime.project_root)
@@ -81,11 +88,17 @@ class SelfHealAgent:
         except RepairTimeout:
             pass  # Reporting cannot count one expired transaction as two failures.
 
-    def start(self):
+    def start(self, *, require_loop: bool = True):
+        """Start the caretaker thread.
+
+        ``require_loop=False`` lets a mixed module start before its event loop exists.
+        Do that only when no health check is a coroutine function: such checks cannot
+        run without the loop and would be misread as failures.
+        """
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            needs_loop = any(
+            needs_loop = require_loop and any(
                 inspect.iscoroutinefunction(self.runtime.handle(target.module_name, target.symbol_name).resolve())
                 or inspect.iscoroutinefunction(target.health_check)
                 or inspect.iscoroutinefunction(getattr(target.health_check, "__call__", None))
@@ -185,7 +198,7 @@ class SelfHealAgent:
             return self.runtime.invoke(module_name=target.module_name, symbol_name=target.symbol_name,
                                        args=args, kwargs=kwargs)
         except Exception as exc:
-            self._notify_failure(target_name, exc)
+            self.report_failure(target_name, exc)
             raise  # Preserve the application error; only future calls use the repair.
 
     async def acall(self, target_name: str, /, *args, **kwargs):
@@ -199,8 +212,20 @@ class SelfHealAgent:
                                              args=args, kwargs=kwargs)
         except Exception as exc:
             # CancelledError is a BaseException and never queues a repair.
-            self._notify_failure(target_name, exc)
+            self.report_failure(target_name, exc)
             raise
+
+    def report_failure(self, target_name: str, exc: Exception) -> None:
+        """Queue an inspection for an exception observed by routed application code.
+
+        Exceptions listed in ``ignore_exceptions`` are expected application errors
+        and are never reported. The caller still owns re-raising the exception.
+        """
+        if target_name not in self.targets:
+            raise ValueError("Unknown registered target")
+        if isinstance(exc, self._ignored_exceptions):
+            return
+        self._notify_failure(target_name, exc)
 
     def _notify_failure(self, target_name, exc):
         self._emit("agent_failure", f"{target_name}: {type(exc).__name__}; queued an inspection.")

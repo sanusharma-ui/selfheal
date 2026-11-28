@@ -7,9 +7,10 @@ from .terminal import TerminalReporter
 from .agent import SelfHealAgent
 from .timing import RepairTimeout
 from .checks import HealthSuite, PropertyCheck, ScenarioCheck
+from .protection import ProtectedModule, Protection, protect
 
 __all__ = ["SelfHealConfig", "SelfHealRuntime", "RepairReview", "RepairResult",
            "HealthCheckResult", "HealthReport", "RepairEvent", "LiveControlServer",
            "LiveTarget", "TerminalReporter", "SelfHealAgent", "AgentConfig", "ConfigurationError", "RepairTimeout",
-           "HealthSuite", "PropertyCheck", "ScenarioCheck"]
+           "HealthSuite", "PropertyCheck", "ScenarioCheck", "protect", "Protection", "ProtectedModule"]
 __version__ = "0.3.0"

@@ -159,7 +159,39 @@ activation. For production-shaped apps, maintain regression tests as well as
 health checks. `SelfHealConfig(run_tests=False)` is an explicit choice to rely on
 syntax and registered health contracts rather than pytest.
 
+### Protect a whole module in one line
+
+Instead of registering every function by hand, protect all eligible functions of a
+module at once:
+
+```python
+import selfheal
+from myapp import pricing
+
+pricing = selfheal.protect(pricing, health_check=pricing_health, retry_safe=("quote",))
+pricing.quote(100, 0.10)          # routed through the agent, like agent.bind("...")
+```
+
+`protect()` returns a read-only proxy: protected functions are routed through the
+agent, everything else (constants, classes, imports) is forwarded to the real module.
+Each function stays its **own** target, so an AI patch can only change that
+function's body. Eligible are public, module-level `def`/`async def` functions
+defined in the module; imports, aliases, lambdas, generators, closures and decorated
+wrappers are skipped and listed in `pricing.__selfheal__.skipped`. Methods are not
+covered; register them as dotted `LiveTarget`s. Useful options: `include`, `exclude`
+(globs), `include_private`, `ignore_exceptions=(ValueError,)` for expected errors,
+`control=True` for the terminal commands, and `protect(a, b)` for several modules
+sharing one agent. Control lives on `pricing.__selfheal__` (`close()`, `status()`).
+
+Know the limits: the module namespace is not patched, so calls made *inside* the
+module, or through `from myapp.pricing import quote`, bypass protection; always call
+through the returned object. Without `health_check` only a weak "still callable"
+contract exists, so only exceptions (not wrong results) are noticed. Review-only is the
+default; `auto_apply` needs `retry_safe` for every protected function. A synchronous
+function called on an event-loop thread runs unprotected with a one-time warning.
+
 ### Choose the integration API
+
 
 | API | Use it for |
 | --- | --- |

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `selfheal.protect(module, ...)` protects every eligible module-level function with one
+  call, returning a read-only routed proxy. Per-function targets, `include`/`exclude`,
+  per-function health checks and retry safety, `ignore_exceptions`, optional control server.
+- `SelfHealAgent(ignore_exceptions=...)`, `SelfHealAgent.report_failure()` and
+  `SelfHealAgent.start(require_loop=False)`.
+
 - Dotted targets for directly defined Python instance/static/class methods and
   property accessors, with class-cell preservation and descriptor-aware rollback.
 - Developer-owned `HealthSuite`, `ScenarioCheck` and optional Hypothesis-backed
