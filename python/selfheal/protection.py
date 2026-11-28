@@ -149,7 +149,9 @@ class Protection:
     def status(self) -> dict:
         return {"functions": list(self.targets), "skipped": dict(self.skipped),
                 "default_health_only": list(self.default_health), "started": self._started,
-                "closed": self._closed, "agent": self.agent.status()}
+                "closed": self._closed, "degraded": self.runtime.degraded,
+                "degraded_targets": [item["target"] for item in self.runtime.telemetry.degraded_targets()],
+                "agent": self.agent.status()}
 
     def __repr__(self) -> str:
         return f"<Protection {len(self.targets)} functions, started={self._started}, closed={self._closed}>"

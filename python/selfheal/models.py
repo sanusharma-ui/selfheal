@@ -53,6 +53,12 @@ class RepairResult:
     review: RepairReview | None = None
     status: str = "stopped"
     snapshot_file: str | None = None
+    degraded: bool = False
+
+    def __post_init__(self) -> None:
+        # Healing never masks a bug as clean: every applied live repair is degraded.
+        if self.healed or self.status == "applied":
+            self.degraded = True
 
 
 @dataclass(frozen=True, slots=True)

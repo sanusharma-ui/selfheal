@@ -10,6 +10,7 @@ from typing import Any
 import asyncio
 import importlib
 import inspect as inspection
+import logging
 import time
 import uuid
 
@@ -29,7 +30,11 @@ from .providers import AIProvider, provider_from_env
 from .registry import FunctionRegistry
 from .scope import validate_edit_scope
 from .health_worker import CandidateIsolationError, candidate_health
+from .telemetry import (DashboardConfig, DashboardTelemetry, function_code_hash,
+                        resolve_code_hash, source_sha256)
 from .timing import RepairDeadline, RepairTimeout, current_deadline
+
+logger = logging.getLogger("selfheal")
 
 try:
     from ._core import CoreEngine
@@ -50,7 +55,9 @@ class SelfHealRuntime:
 
     def __init__(self, config: SelfHealConfig, *, provider: AIProvider | None = None,
                  reviewer: Callable[[RepairReview], bool] | None = None,
-                 event_sink: Callable[[RepairEvent], None] | None = None):
+                 event_sink: Callable[[RepairEvent], None] | None = None,
+                 dashboard_config: DashboardConfig | None = None,
+                 telemetry: DashboardTelemetry | None = None):
         check_native_compatibility()
         self.config = config
         self.project_root = config.normalized_root()
@@ -70,6 +77,18 @@ class SelfHealRuntime:
         self._disabled = False
         self.core = CoreEngine(str(self.project_root), config.python_executable,
                                config.run_tests, config.snapshot_dir, config.audit_file)
+        resolved_dashboard = (
+            dashboard_config if dashboard_config is not None
+            else DashboardConfig.from_env(default_app_name=self.project_root.name, strict=False)
+        )
+        self.telemetry = (
+            telemetry if telemetry is not None
+            else DashboardTelemetry(
+                self.project_root,
+                dashboard_config=resolved_dashboard,
+                telemetry_file=config.telemetry_file,
+            )
+        )
 
     def handle(self, module_name: str, symbol_name: str):
         return self.registry.handle(module_name, symbol_name)
@@ -180,7 +199,10 @@ class SelfHealRuntime:
         """Dispatch current code under the activation lock, without automatic repair."""
         self._sync_entry("await runtime.ainvoke(...)", dispatch=True)
         with self._locked():
-            return self._sync_target(module_name, symbol_name)(*args, **(kwargs or {}))
+            value = self._sync_target(module_name, symbol_name)(*args, **(kwargs or {}))
+        if self.telemetry.is_degraded(module_name, symbol_name):
+            self.telemetry.record_healed_call(module_name, symbol_name)
+        return value
 
     async def ainvoke(self, *, module_name: str, symbol_name: str,
                       args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None) -> Any:
@@ -190,7 +212,10 @@ class SelfHealRuntime:
             function = self.handle(module_name, symbol_name).resolve()
             if not inspection.iscoroutinefunction(function):
                 raise TypeError("ainvoke/acall require a module-level coroutine function")
-            return await function(*args, **(kwargs or {}))
+            value = await function(*args, **(kwargs or {}))
+        if self.telemetry.is_degraded(module_name, symbol_name):
+            self.telemetry.record_healed_call(module_name, symbol_name)
+        return value
 
     async def acall(self, *, module_name: str, symbol_name: str,
                     args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None,
@@ -204,7 +229,10 @@ class SelfHealRuntime:
                 raise TypeError("ainvoke/acall require a module-level coroutine function")
             original_code = function.__code__
             try:
-                return await function(*args, **(kwargs or {}))
+                value = await function(*args, **(kwargs or {}))
+                if self.telemetry.is_degraded(module_name, symbol_name):
+                    self.telemetry.record_healed_call(module_name, symbol_name)
+                return value
             except Exception as exc:
                 failure = exc
                 if nested:
@@ -221,6 +249,11 @@ class SelfHealRuntime:
             result = RepairResult(False, message=f"Healing stopped ({type(error).__name__}). Original exception preserved.")
             self.last_result = result
         if result.healed:
+            logger.warning(
+                "DEGRADED: %s.%s returned a healed retry result under AI patch %s.",
+                module_name, symbol_name, result.proposal_id,
+            )
+            self.telemetry.record_healed_call(module_name, symbol_name, result.proposal_id)
             return result.return_value
         failure.add_note(result.message)
         raise failure.with_traceback(failure.__traceback__)
@@ -295,8 +328,16 @@ class SelfHealRuntime:
     def healing_disabled(self) -> bool:
         return self._disabled
 
+    @property
+    def degraded(self) -> bool:
+        return bool(self.telemetry.degraded_targets())
+
+    def is_degraded(self, module_name: str, symbol_name: str) -> bool:
+        return self.telemetry.is_degraded(module_name, symbol_name)
+
     def _emit(self, phase, message, *, proposal_id=None, diff="", on_event=None):
         event = RepairEvent(phase, redact(message), proposal_id, redact(diff))
+        self.telemetry.record_runtime_event(event)
         for sink in (self.event_sink, on_event):
             if sink is not None:
                 try:
@@ -330,7 +371,9 @@ class SelfHealRuntime:
         self._sync_entry("await runtime.acheck_health(...)")
         with RepairDeadline(self.config):
             with self._locked():
-                return self._health(module_name, check)
+                report = self._health(module_name, check)
+        self.telemetry.record_health(module_name, None, report)
+        return report
 
     def inspect(self, *, module_name: str, symbol_name: str,
                 health_check: Callable[[ModuleType], HealthReport | Awaitable[HealthReport]],
@@ -403,6 +446,7 @@ class SelfHealRuntime:
                 self.language.prepare(module_name, original.decode("utf-8"), editable_symbols)
                 self._emit("inspection_started", f"Inspecting {module_name}.{symbol_name} ({operation})", on_event=on_event)
                 baseline = self._health(module_name, health_check)
+                self.telemetry.record_health(module_name, symbol_name, baseline, target_file=target)
                 self._emit("baseline_health", baseline.describe(), on_event=on_event)
                 if not baseline.checks:
                     raise ValueError("Register at least one developer health check before requesting a patch")
@@ -411,9 +455,19 @@ class SelfHealRuntime:
                     observed_failure or ("Developer requested live inspection" if baseline.ok else baseline.describe()),
                     "", module_name, symbol_name, target, "", "",
                 )
+                failure_summary = None
                 if not baseline.ok:
                     self.core.record_failure(str(target), failure.exception_type,
                                              redact(failure.message), module_name, symbol_name)
+                    failure_summary = self.telemetry.record_failure(
+                        module_name=module_name,
+                        symbol_name=symbol_name,
+                        exception_type=failure.exception_type,
+                        message=failure.message,
+                        target_file=target,
+                    )
+                elif observed_failure:
+                    failure_summary = self.telemetry.get_failure(module_name, symbol_name)
                 request = RepairRequest(failure, original.decode("utf-8"), self.project_root,
                                         operation, instructions,
                                         baseline.describe() + ("\nObserved runtime failure: " + redact(observed_failure) if observed_failure else ""),
@@ -428,7 +482,7 @@ class SelfHealRuntime:
 
             result = self._repair(request, original, confirm=confirm, retry_safe=retry_safe,
                                   auto_apply=apply, preview=not apply, on_event=on_event,
-                                  health_check=health_check)
+                                  health_check=health_check, failure_summary=failure_summary)
         except (RepairTimeout, RepairCancelled) as exc:
             result = RepairResult(False, message=str(exc),
                                   status="cancelled" if isinstance(exc, RepairCancelled) else "timed_out")
@@ -461,11 +515,15 @@ class SelfHealRuntime:
                 return function(*args, **(kwargs or {}))
             self.last_result = None
             try:
-                return function(*args, **(kwargs or {}))
+                value = function(*args, **(kwargs or {}))
+                if self.telemetry.is_degraded(module_name, symbol_name):
+                    self.telemetry.record_healed_call(module_name, symbol_name)
+                return value
             except Exception as exc:
                 key = (module_name, symbol_name)
                 limited = self._auto_admit(key)
                 if limited is not None:
+                    self.telemetry.record_failure(module_name=module_name, symbol_name=symbol_name, exc=exc)
                     self.last_result = limited
                     exc.add_note(limited.message)
                     raise
@@ -489,6 +547,11 @@ class SelfHealRuntime:
                     if self.last_result is not None:
                         self._auto_finished(key, self.last_result)
                 if self.last_result.healed:
+                    logger.warning(
+                        "DEGRADED: %s.%s returned a healed retry result under AI patch %s.",
+                        module_name, symbol_name, self.last_result.proposal_id,
+                    )
+                    self.telemetry.record_healed_call(module_name, symbol_name, self.last_result.proposal_id)
                     self._emit("complete", self.last_result.message, proposal_id=self.last_result.proposal_id)
                     return self.last_result.return_value
                 self._emit("complete", self.last_result.message, proposal_id=self.last_result.proposal_id)
@@ -508,6 +571,12 @@ class SelfHealRuntime:
             symbol_name=symbol_name, target_file=target, args=args, kwargs=kwargs)
         self.core.record_failure(str(target), failure.exception_type,
                                  redact(failure.message), module_name, symbol_name)
+        failure_summary = self.telemetry.record_failure(
+            module_name=module_name,
+            symbol_name=symbol_name,
+            exc=exc,
+            target_file=target,
+        )
         original = target.read_bytes()
         if len(original) > self.config.max_replacement_bytes:
             return RepairResult(False, message="Source exceeds the configured repair size limit.")
@@ -518,10 +587,12 @@ class SelfHealRuntime:
                                          editable_symbols=(symbol_name,)), original,
                             confirm=lambda: self._guard(
                                 lambda: self.handle(module_name, symbol_name)(*args, **kwargs), "live retry", allow_async=True),
-                            retry_safe=retry_safe, auto_apply=self.config.auto_apply)
+                            retry_safe=retry_safe, auto_apply=self.config.auto_apply,
+                            failure_summary=failure_summary)
 
     def _repair(self, request, original, *, confirm, retry_safe,
-                auto_apply, preview=False, on_event=None, health_check=None) -> RepairResult:
+                auto_apply, preview=False, on_event=None, health_check=None,
+                failure_summary=None) -> RepairResult:
         target = request.failure.target_file
         source = request.source_code
         module_name = request.failure.module_name
@@ -575,25 +646,60 @@ class SelfHealRuntime:
             syntax_ok=report.syntax_ok, tests_ok=report.tests_ok,
             verification_details=redact(report.details),
         )
+        symbols_for_hash = request.editable_symbols or (request.failure.symbol_name,)
+        orig_sha = source_sha256(original)
+        cand_sha = source_sha256(replacement)
+        before_hashes = {sym: resolve_code_hash(module_name, sym) or "" for sym in symbols_for_hash}
+        after_hashes = {
+            sym: function_code_hash(func_obj, code_override=code_obj)
+            for sym, (func_obj, code_obj) in zip(request.editable_symbols, updates)
+        }
 
-        def stopped(message, status="failed", snapshot_file=None):
+        def log_proposal(status_value, approval_state, msg, snap=None):
+            self.telemetry.record_proposal(
+                proposal_id=proposal_id,
+                module_name=module_name,
+                symbol_name=request.failure.symbol_name,
+                editable_symbols=symbols_for_hash,
+                target_file=target,
+                operation=request.operation,
+                status=status_value,
+                approval_state=approval_state,
+                retry_safe=retry_safe,
+                diff=diff,
+                explanation=str(proposal.explanation),
+                review=review,
+                before_code_hashes=before_hashes,
+                after_code_hashes=after_hashes,
+                original_source_sha256=orig_sha,
+                candidate_source_sha256=cand_sha,
+                snapshot_file=snap,
+                failure_summary=failure_summary,
+                message=msg,
+            )
+
+        def stopped(message, status="failed", snapshot_file=None, approval_state="stopped"):
+            log_proposal(status, approval_state, message, snapshot_file)
             return RepairResult(False, proposal_id, message, review=review,
                                 status=status, snapshot_file=snapshot_file)
 
         self._event(target, proposal_id, "repair_reviewed", f"verified={report.ok}")
         if not report.ok:
-            return stopped("Candidate verification failed; source unchanged.")
+            return stopped("Candidate verification failed; source unchanged.", approval_state="verification_failed")
         if preview:
-            return stopped("Preview verified. No live patch applied; run without --preview to activate a fresh candidate.", "preview")
+            return stopped("Preview verified. No live patch applied; run without --preview to activate a fresh candidate.",
+                           "preview", approval_state="preview_only")
         if not auto_apply:
             if self.reviewer is None:
-                return stopped("Review required. Inspect last_result.review and configure a reviewer callback.")
+                return stopped("Review required. Inspect last_result.review and configure a reviewer callback.",
+                               approval_state="pending_review")
             approved = self._guard(lambda: self.reviewer(review), "developer review") is True
             self._event(target, proposal_id, "repair_approved" if approved else "repair_rejected", "Developer review decision")
             if not approved:
-                return stopped("Repair was not approved; source unchanged.")
+                return stopped("Repair was not approved; source unchanged.", approval_state="reviewer_rejected")
         if retry_safe is not True or not self.config.retry_after_repair:
-            return stopped("Activation requires retry_safe=True and retry_after_repair=True; source unchanged.")
+            return stopped("Activation requires retry_safe=True and retry_after_repair=True; source unchanged.",
+                           approval_state="retry_unsafe")
         # All routed calls pause during final verification, swap, health and rollback.
         with self._locked():
             self._check("activation preparation")
@@ -609,7 +715,8 @@ class SelfHealRuntime:
                                                            updates=updates)
                 self._emit("candidate_health", candidate_health_report.describe(), proposal_id=proposal_id, on_event=on_event)
                 if not candidate_health_report.ok:
-                    return stopped("Candidate failed developer health checks; live source and functions unchanged.")
+                    return stopped("Candidate failed developer health checks; live source and functions unchanged.",
+                                   approval_state="candidate_health_failed")
                 if target.read_bytes() != original:
                     return stopped("Source changed during candidate health checks; candidate discarded.")
                 if not context_unchanged(self.project_root, request.related_sources):
@@ -684,10 +791,19 @@ class SelfHealRuntime:
                     raise
                 return stopped(reason, "disabled" if self._disabled else
                                ("timed_out" if isinstance(retry_exc, RepairTimeout) else
-                                "cancelled" if isinstance(retry_exc, RepairCancelled) else "rolled_back"), receipt.snapshot_file)
+                                "cancelled" if isinstance(retry_exc, RepairCancelled) else "rolled_back"),
+                               receipt.snapshot_file, approval_state="rolled_back")
         message = "Repair verified, activated and retry confirmed." if request.operation == "repair" else "Live patch committed after all developer health checks passed."
+        approval_mode = "auto_applied" if auto_apply else "reviewer_approved"
+        log_proposal("applied", approval_mode, message, receipt.snapshot_file)
+        logger.warning(
+            "DEGRADED: %s.%s is running an AI-applied patch (%s); snapshot=%s. Commit a permanent fix.",
+            module_name, request.failure.symbol_name, proposal_id, receipt.snapshot_file,
+        )
         try:
+            self._emit("degraded", f"DEGRADED: {module_name}.{request.failure.symbol_name} is running an AI patch ({proposal_id}).",
+                       proposal_id=proposal_id, on_event=on_event)
             self._emit("committed", message, proposal_id=proposal_id, on_event=on_event)
         except (RepairTimeout, RepairCancelled):
             pass
-        return RepairResult(True, proposal_id, message, value, review, "applied", receipt.snapshot_file)
+        return RepairResult(True, proposal_id, message, value, review, "applied", receipt.snapshot_file, degraded=True)

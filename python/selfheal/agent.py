@@ -228,6 +228,12 @@ class SelfHealAgent:
         self._notify_failure(target_name, exc)
 
     def _notify_failure(self, target_name, exc):
+        target = self.targets[target_name]
+        self.runtime.telemetry.record_failure(
+            module_name=target.module_name,
+            symbol_name=target.symbol_name,
+            exc=exc,
+        )
         self._emit("agent_failure", f"{target_name}: {type(exc).__name__}; queued an inspection.")
         with self._lock:
             text = redact(f"{type(exc).__name__}: {exc}")
@@ -256,6 +262,8 @@ class SelfHealAgent:
             self._prune(now)
             return {"running": self._thread is not None and self._thread.is_alive(),
                     "paused": self._paused, "active_target": self._active,
+                    "degraded": self.runtime.degraded,
+                    "degraded_targets": [item["target"] for item in self.runtime.telemetry.degraded_targets()],
                     "config": asdict(self.config), "pending": sorted(self._pending),
                     "attempts_last_hour": len(self._attempts),
                     "suspended": sorted(self._suspended),
@@ -317,14 +325,21 @@ class SelfHealAgent:
         with self._lock:
             observed_failure = self._notifications.pop(name, "")
         report = self.runtime.check_health(target.module_name, target.health_check)
+        self.runtime.telemetry.record_health(target.module_name, target.symbol_name, report)
         improvement = self.config.improvement_instructions.strip()
         improve_now = bool(report.ok and improvement and not observed_failure)
         if report.ok and not self.config.scan_when_healthy and not improvement and not force and not observed_failure:
+            degraded = self.runtime.is_degraded(target.module_name, target.symbol_name)
             with self._lock:
-                self._last[name] = {"status": "healthy", "message": "Local checks passed; no AI request."}
+                self._last[name] = {
+                    "status": "healthy",
+                    "degraded": degraded,
+                    "message": ("Local checks passed under an AI patch (degraded); no new AI request."
+                                if degraded else "Local checks passed; no AI request."),
+                }
                 self._failures[name] = 0
                 self._backoff.pop(name, None)
-            self._emit("agent_healthy", f"{name}: local checks passed; no AI request.")
+            self._emit("agent_healthy", f"{name}: local checks passed" + (" (degraded)" if degraded else "") + "; no AI request.")
             return
         with self._lock:
             now = time.monotonic()
@@ -358,7 +373,8 @@ class SelfHealAgent:
                 return
             if result.status in ("applied", "no_change", "preview"):
                 with self._lock:
-                    self._last[name] = {"status": result.status, "message": result.message,
+                    self._last[name] = {"status": result.status, "degraded": bool(result.degraded),
+                                        "message": result.message,
                                         "proposal_id": result.proposal_id, "snapshot_file": result.snapshot_file}
                     self._failures[name] = 0
                     self._backoff.pop(name, None)

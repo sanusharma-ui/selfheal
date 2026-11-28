@@ -32,6 +32,10 @@ def main(argv=None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check-config", help="Validate your local API configuration without making a network request")
     commands.add_parser("doctor", help="Inspect SDK/native compatibility without contacting an AI provider")
+    telemetry_cmd = commands.add_parser("telemetry", help="Inspect live health, errors, patches and degraded state")
+    telemetry_cmd.add_argument("--session", type=Path, default=Path(".selfheal/live.json"))
+    telemetry_cmd.add_argument("--timeout", type=float, default=30)
+    telemetry_cmd.add_argument("--json", action="store_true", help="Print the redacted telemetry snapshot as JSON")
     for name in ("status", "heal", "improve"):
         command = commands.add_parser(name)
         command.add_argument("--session", type=Path, default=Path(".selfheal/live.json"))
@@ -68,13 +72,17 @@ def main(argv=None) -> int:
         from .errors import ConfigurationError
         from .providers import provider_from_env
         from .config import SelfHealConfig
+        from .telemetry import DashboardConfig
         try:
             config = SelfHealConfig(Path.cwd())
             provider = provider_from_env()
+            dashboard = DashboardConfig.from_env(default_app_name=Path.cwd().name, strict=True)
         except (ConfigurationError, OSError) as exc:
             print(f"Configuration error: {exc}")
             return 2
         print(f"Configuration loaded: {type(provider).__name__}. Your key and model are configured.")
+        if dashboard is not None:
+            print(f"Dashboard telemetry: enabled ({dashboard.url}) | app: {dashboard.app_name}")
         print(f"Repair budget: {config.repair_timeout_seconds:g}s total | hard timeout: {config.hard_timeout}")
         print("No API request made. Account access and model availability are checked on the first request.")
         return 0
@@ -87,12 +95,12 @@ def main(argv=None) -> int:
         session = _session(args.session)
         headers = {"Authorization": "Bearer " + session["token"]}
         body = None
-        path = "/status"
+        path = "/telemetry" if args.command == "telemetry" else "/status"
         if args.command == "agent" and args.action != "status":
             body = json.dumps({"action": args.action, "target": args.target}).encode("utf-8")
             headers["Content-Type"] = "application/json"
             path = "/agent"
-        elif args.command not in ("status", "agent"):
+        elif args.command not in ("status", "agent", "telemetry"):
             body = json.dumps({"operation": args.command, "target": args.target,
                                "instructions": args.instructions, "preview": args.preview}).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -100,10 +108,25 @@ def main(argv=None) -> int:
         request = Request(session["url"] + path, data=body, headers=headers)
         # Bypass ambient HTTP proxies and refuse redirects of the session credential.
         with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=args.timeout) as response:
+            if args.command == "telemetry":
+                data = json.loads(response.read(512_000))
+                if args.json:
+                    print(json.dumps(data, indent=2, ensure_ascii=False))
+                    return 0
+                print(f"App: {data.get('app_name', '?')} (PID {data.get('pid')}) | overall: {data.get('overall_status')} | degraded: {data.get('degraded')}")
+                for failure in data.get("active_failures", ()):
+                    loc = failure.get("location") or {}
+                    where = f"{loc.get('file', '?')}:{loc.get('line', 0)}"
+                    print(f"  ERROR {failure['target']} at {where} [{failure['exception_type']}]: {failure['message']} (count={failure['count']})")
+                for item in data.get("degraded_targets", ()):
+                    print(f"  DEGRADED {item['target']} -> proposal {item['proposal_id']} (snapshot: {item.get('snapshot_file')})")
+                return 0
             if args.command in ("status", "agent"):
                 data = json.loads(response.read(64_000))
-                print(f"Running process: {data['pid']} | busy: {data['busy']} | disabled: {data['healing_disabled']}")
+                print(f"Running process: {data['pid']} | busy: {data['busy']} | degraded: {data.get('degraded', False)} | disabled: {data['healing_disabled']}")
                 print("Registered targets:", ", ".join(data["targets"]))
+                if data.get("degraded_targets"):
+                    print("Degraded targets (AI-patched):", ", ".join(data["degraded_targets"]))
                 if data.get("repair_timeout_seconds") is not None:
                     print(f"Repair budget: {data['repair_timeout_seconds']:g}s | hard timeout: {data['hard_timeout']}")
                 if data["last_result"]:

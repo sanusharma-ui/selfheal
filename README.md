@@ -87,6 +87,11 @@ GROQ_API_KEY=your-groq-key
 GROQ_MODEL=your-enabled-json-capable-model
 OPENAI_API_KEY=
 OPENAI_MODEL=
+
+# Optional outbound telemetry push to your dashboard (non-blocking, fail-silent):
+SELFHEAL_DASHBOARD_URL=
+SELFHEAL_DASHBOARD_KEY=
+SELFHEAL_APP_NAME=
 ```
 
 Replace the placeholders with **your own key and enabled model**. Set
@@ -240,6 +245,7 @@ In another terminal, use the same working directory or pass `--session`:
 
 ```shell
 python -m selfheal status
+python -m selfheal telemetry
 python -m selfheal heal --target pricing --preview
 python -m selfheal heal --target pricing
 python -m selfheal improve "Handle invalid discounts clearly" --target pricing

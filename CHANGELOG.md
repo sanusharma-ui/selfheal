@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Non-blocking, fail-silent `DashboardTelemetry` and `DashboardConfig` (`SELFHEAL_DASHBOARD_URL`,
+  `SELFHEAL_DASHBOARD_KEY`, `SELFHEAL_APP_NAME`) with bounded LRU state, code-hash keyed
+  failure invalidation (`function_code_hash`), default secret/argument redaction, degraded
+  patch marking (`RepairResult.degraded`, `runtime.degraded`), `/telemetry` control endpoint,
+  and `python -m selfheal telemetry`.
 - `selfheal.protect(module, ...)` protects every eligible module-level function with one
   call, returning a read-only routed proxy. Per-function targets, `include`/`exclude`,
   per-function health checks and retry safety, `ignore_exceptions`, optional control server.

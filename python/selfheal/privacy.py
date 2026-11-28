@@ -11,7 +11,7 @@ _ASSIGNMENT = re.compile(
 _BARE = re.compile(
     r"(?i)(\b(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*)(?![\"'])([^\s,;]+)"
 )
-_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,})\b")
+_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|shk_[A-Za-z0-9_-]{12,})\b")
 _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*")
 
 

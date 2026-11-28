@@ -114,10 +114,19 @@ class LiveControlServer:
             def do_GET(self):
                 if not self.authenticated():
                     return
-                if self.path != "/status":
-                    self.reply(404, {"error": "Unknown endpoint"})
+                if self.path == "/status":
+                    self.reply(200, owner.status())
                     return
-                self.reply(200, owner.status())
+                if self.path == "/telemetry":
+                    telemetry = getattr(owner.runtime, "telemetry", None)
+                    payload = (
+                        telemetry.snapshot(healing_disabled=owner.runtime.healing_disabled)
+                        if telemetry is not None
+                        else {"schema_version": 1, "overall_status": "unknown", "degraded": False}
+                    )
+                    self.reply(200, payload)
+                    return
+                self.reply(404, {"error": "Unknown endpoint"})
 
             def do_POST(self):
                 if not self.authenticated():
@@ -185,6 +194,7 @@ class LiveControlServer:
                         apply=not body["preview"], on_event=event_sink,
                     )
                     owner._last = {"status": result.status, "healed": result.healed,
+                                   "degraded": bool(result.degraded),
                                    "message": result.message, "proposal_id": result.proposal_id,
                                    "snapshot_file": result.snapshot_file}
                     send({"kind": "result", **owner._last, "pid": os.getpid()})
@@ -233,8 +243,12 @@ class LiveControlServer:
         self.port = self._server.server_address[1]
 
     def status(self):
+        telemetry = getattr(self.runtime, "telemetry", None)
         return {"pid": os.getpid(), "busy": self._operation.locked(),
                 "healing_disabled": self.runtime.healing_disabled,
+                "degraded": bool(getattr(self.runtime, "degraded", False)),
+                "degraded_targets": ([item["target"] for item in telemetry.degraded_targets()]
+                                     if telemetry is not None else []),
                 "targets": list(self.targets), "last_result": self._last,
                 "repair_timeout_seconds": getattr(getattr(self.runtime, "config", None), "repair_timeout_seconds", None),
                 "hard_timeout": getattr(getattr(self.runtime, "config", None), "hard_timeout", None),

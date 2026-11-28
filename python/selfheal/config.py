@@ -21,6 +21,7 @@ class SelfHealConfig:
     python_executable: str = sys.executable
     snapshot_dir: str = ".selfheal/snapshots"
     audit_file: str = ".selfheal/audit.jsonl"
+    telemetry_file: str = ".selfheal/telemetry.jsonl"
     max_replacement_bytes: int = 128_000
     repair_timeout_seconds: float | None = None
     timeout_cleanup_seconds: float | None = None
@@ -37,7 +38,7 @@ class SelfHealConfig:
                 raise ConfigurationError(f"{name} must be a boolean")
         if type(self.python_executable) is not str or not self.python_executable.strip():
             raise ConfigurationError("python_executable must identify the application's Python interpreter")
-        for name in ("snapshot_dir", "audit_file"):
+        for name in ("snapshot_dir", "audit_file", "telemetry_file"):
             value = getattr(self, name)
             if type(value) is not str or not value.strip():
                 raise ConfigurationError(f"{name} must be a nonempty relative path inside project_root")
